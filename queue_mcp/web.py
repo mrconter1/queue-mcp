@@ -77,6 +77,21 @@ def _state(session_id: str | None) -> dict[str, Any]:
     return {"sessions": sessions, **store.listing(chosen, include_finished=True)}
 
 
+async def _off_loop(work, *args: Any) -> Any:
+    """Run something that touches the disk without holding up every other call.
+
+    The board shares its event loop with the MCP tools. Reading files or waiting
+    for a queue's lock on that loop stops every session on the machine at once.
+    """
+    began = time.monotonic()
+    try:
+        return await asyncio.to_thread(work, *args)
+    finally:
+        took = time.monotonic() - began
+        if took > store.SLOW_SECONDS:
+            store.log.warning("slow board call: %.1fs in %s", took, getattr(work, "__name__", work))
+
+
 def _from_the_board(request: Request) -> bool:
     """Whether a write really came from this page, and not from another site.
 
@@ -129,7 +144,7 @@ def attach(server: Any) -> None:
     @server.custom_route("/api/state", methods=["GET"])
     async def state(request: Request) -> Response:
         try:
-            return JSONResponse(_state(request.query_params.get("session")), headers=NO_STORE)
+            return JSONResponse(await _off_loop(_state, request.query_params.get("session")), headers=NO_STORE)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400, headers=NO_STORE)
 
@@ -145,8 +160,8 @@ def attach(server: Any) -> None:
         try:
             payload = await _body(request)
             session_id = _session_of(payload)
-            apply(session_id, payload)
-            return JSONResponse(_state(session_id), headers=NO_STORE)
+            await _off_loop(apply, session_id, payload)
+            return JSONResponse(await _off_loop(_state, session_id), headers=NO_STORE)
         except (KeyError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400, headers=NO_STORE)
         except OSError as exc:
@@ -202,7 +217,7 @@ def attach(server: Any) -> None:
         # "whichever queue has work" as it moved: with several Claude sessions
         # running on this machine, the board changed to a different session's
         # list whenever one of them claimed an item.
-        pinned = _resolve(request.query_params.get("session"))
+        pinned = await _off_loop(_resolve, request.query_params.get("session"))
 
         async def stream():
             own = -1.0
@@ -225,7 +240,7 @@ def attach(server: Any) -> None:
                         push = True
                 if push:
                     own = stamp
-                    yield "data: " + json.dumps(_state(pinned)) + SEPARATOR
+                    yield "data: " + json.dumps(await _off_loop(_state, pinned)) + SEPARATOR
                     beat = now
                 elif now - beat > BEAT_SECONDS:
                     # A named event rather than a comment, because the page has

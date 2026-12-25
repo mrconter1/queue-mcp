@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from typing import Any
 
 import uvicorn
@@ -29,8 +30,9 @@ server = MCPServer(
         "Per-session task queue. Work items through it one at a time: call "
         "queue_next to claim the next item, call queue_running as the work "
         "actually starts (spawn a forked subagent when the item's mode is "
-        "'fork'), then call queue_complete before claiming the next. Stop when "
-        "queue_next returns nothing. "
+        "'fork'), then call queue_complete with claim_next=true, which finishes "
+        "the item and hands you the next one in one call. Stop when it returns "
+        "drained=true. "
         "Always pass the current Claude Code session id as session_id. "
         "queue_history answers what has already been processed, across all "
         "sessions, including items that were dropped before they ran."
@@ -110,9 +112,19 @@ def queue_current(session_id: str) -> dict[str, Any]:
 
 
 @server.tool()
-def queue_complete(session_id: str, item_id: int, result: str = "", failed: bool = False) -> dict[str, Any]:
-    """Mark an item done (or failed) and record a short result summary."""
+def queue_complete(
+    session_id: str, item_id: int, result: str = "", failed: bool = False, claim_next: bool = False
+) -> dict[str, Any]:
+    """Mark an item done (or failed) and record a short result summary.
+
+    With claim_next=true the next pending item is claimed in the same call and
+    returned as next, so no separate queue_next is needed. drained=true then
+    means the queue is empty: stop and hand control back to the user.
+    """
     try:
+        if claim_next:
+            item, following = store.finish_and_claim(session_id, item_id, result, failed)
+            return _ok(item=item, next=following, drained=following is None)
         return _ok(item=store.finish(session_id, item_id, result, failed))
     except (KeyError, ValueError, OSError) as exc:
         return _err(str(exc))
@@ -201,6 +213,20 @@ def main() -> None:
     # to turn the access log off: one line per request was nearly all of a log
     # the orchestrator can only rotate between restarts. Startup lines and
     # errors still land in it.
+    asyncio.run(_serve(), loop_factory=asyncio.SelectorEventLoop)
+
+
+async def _watch_the_loop() -> None:
+    """Say so in the log when something has held up every call at once."""
+    while True:
+        before = time.monotonic()
+        await asyncio.sleep(1)
+        late = time.monotonic() - before - 1
+        if late > store.SLOW_SECONDS:
+            store.log.warning("event loop held up for %.1fs", late)
+
+
+async def _serve() -> None:
     config = uvicorn.Config(
         guard.wrap(server.streamable_http_app(host=HOST)),
         host=HOST,
@@ -208,7 +234,11 @@ def main() -> None:
         log_level=server.settings.log_level.lower(),
         access_log=False,
     )
-    asyncio.run(uvicorn.Server(config).serve(), loop_factory=asyncio.SelectorEventLoop)
+    watcher = asyncio.create_task(_watch_the_loop())
+    try:
+        await uvicorn.Server(config).serve()
+    finally:
+        watcher.cancel()
 
 
 if __name__ == "__main__":
