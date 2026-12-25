@@ -10,6 +10,7 @@ of waiting for it.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from contextlib import contextmanager
@@ -24,6 +25,12 @@ LAST_SESSION = ROOT / "last-session"
 # per-session files are working state and get cleared; this is the log that is
 # meant to survive, so nothing is ever rewritten or deleted here.
 HISTORY = ROOT / "history.jsonl"
+
+# Anything on this machine-local store that takes longer than this is logged, so
+# that a client's "operation timed out" can be matched to a cause.
+SLOW_SECONDS = 1.0
+
+log = logging.getLogger("queue_mcp")
 
 PENDING = "pending"
 IN_PROGRESS = "in_progress"
@@ -81,6 +88,7 @@ def _lock(session_id: str) -> Iterator[None]:
     """Cross-process lock so the server and CLI cannot interleave writes."""
     SESSIONS.mkdir(parents=True, exist_ok=True)
     lock_path = _path(session_id).with_suffix(".lock")
+    asked = time.monotonic()
     deadline = time.monotonic() + STALE_LOCK_SECONDS
     refused: OSError | None = None
     while True:
@@ -114,6 +122,9 @@ def _lock(session_id: str) -> Iterator[None]:
         if time.monotonic() > deadline:
             raise TimeoutError(f"queue for {session_id} stayed locked") from refused
         time.sleep(0.02)
+    waited = time.monotonic() - asked
+    if waited > SLOW_SECONDS:
+        log.warning("slow lock: waited %.1fs for %s", waited, session_id)
     try:
         os.close(fd)
         yield
@@ -319,6 +330,19 @@ def current(session_id: str) -> dict[str, Any] | None:
 
 
 def finish(session_id: str, item_id: int, result: str = "", failed: bool = False) -> dict[str, Any]:
+    return finish_and_claim(session_id, item_id, result, failed, claim=False)[0]
+
+
+def finish_and_claim(
+    session_id: str, item_id: int, result: str = "", failed: bool = False, claim: bool = True
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Finish one item and, in the same write, claim the next pending one.
+
+    Two tool calls cost a session two model turns for what is one step. Done
+    under one lock, so nothing can slip in between. The second value is None
+    when the queue is drained, or when ``claim`` is off. An item that is already
+    running is returned rather than starting a second one beside it.
+    """
     with _lock(session_id):
         data = _read(session_id)
         item = _find(data, item_id)
@@ -326,8 +350,16 @@ def finish(session_id: str, item_id: int, result: str = "", failed: bool = False
         item["finished"] = _now()
         item["result"] = result or None
         _archive(session_id, item, item["status"])
+        following = None
+        if claim:
+            following = next((i for i in data["items"] if i["status"] == IN_PROGRESS), None)
+            if following is None:
+                following = next((i for i in data["items"] if i["status"] == PENDING), None)
+                if following is not None:
+                    following["status"] = IN_PROGRESS
+                    following["started"] = _now()
         _write(session_id, data)
-        return item
+        return item, following
 
 
 def remove(session_id: str, item_id: int) -> dict[str, Any]:
@@ -453,13 +485,35 @@ def changed_at(session_id: str | None = None) -> float:
         return 0.0
 
 
+# What each session file said when it was last read, by path, with the
+# modification time and size it had then.
+_summaries: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+
 def sessions() -> list[dict[str, Any]]:
-    """Every known queue, newest activity first -- used by the CLI to pick a default."""
+    """Every known queue, newest activity first -- used by the CLI to pick a default.
+
+    Only files that changed since the last look are read. The directory grows by
+    one file per Claude session for ever, and a board asks this on every change:
+    at a thousand files, reading them all each time held up every other call.
+    """
     if not SESSIONS.exists():
         return []
     out = []
+    seen = set()
     for path in SESSIONS.glob("*.json"):
         if path.name.endswith(".tmp") or ".corrupt-" in path.name:
+            continue
+        key = str(path)
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        mark = (stat.st_mtime_ns, stat.st_size)
+        seen.add(key)
+        known = _summaries.get(key)
+        if known is not None and known[0] == mark:
+            out.append(dict(known[1]))
             continue
         try:
             raw = _read_text(path)
@@ -470,15 +524,17 @@ def sessions() -> list[dict[str, Any]]:
             continue
         pending = sum(1 for i in data["items"] if i["status"] == PENDING)
         running = sum(1 for i in data["items"] if i["status"] == IN_PROGRESS)
-        out.append(
-            {
-                "session_id": data["session_id"],
-                "pending": pending,
-                "in_progress": running,
-                "total": len(data["items"]),
-                "updated": data.get("updated", ""),
-            }
-        )
+        summary = {
+            "session_id": data["session_id"],
+            "pending": pending,
+            "in_progress": running,
+            "total": len(data["items"]),
+            "updated": data.get("updated", ""),
+        }
+        _summaries[key] = (mark, summary)
+        out.append(dict(summary))
+    for gone in [k for k in list(_summaries) if k not in seen]:
+        _summaries.pop(gone, None)
     return sorted(out, key=lambda s: s["updated"], reverse=True)
 
 

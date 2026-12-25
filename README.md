@@ -78,7 +78,8 @@ On receiving a request that passes the test:
 3. Do the work.
 4. `queue_complete` with a one-line result. Mark `failed: true` if it did not
    work; do not silently mark it done.
-5. Back to step 1. Stop when `queue_next` returns `drained: true`.
+5. Pass `claim_next: true` to `queue_complete` to get the next item in the same
+   call instead of going back to step 1. Stop when it returns `drained: true`.
 
 **Rules that matter:**
 - **One at a time.** Never claim a new item while one is in progress.
@@ -133,7 +134,7 @@ choice is kept in the URL, so a tab can be left on one queue.
 | `queue_list` / `queue_current` | What is queued, what is running |
 | `queue_next` | Claim the next item |
 | `queue_running` | Say the work has actually started, not just been claimed |
-| `queue_complete` | Mark done or failed |
+| `queue_complete` | Mark done or failed; `claim_next: true` also claims the next item |
 | `queue_remove` / `queue_edit` / `queue_move` / `queue_clear` | Change the queue |
 | `queue_sessions` / `queue_history` | Every known queue, and past work |
 

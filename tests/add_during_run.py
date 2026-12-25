@@ -477,11 +477,59 @@ def the_text_can_be_selected() -> None:
     store.clear(session, finished_only=False)
 
 
+def finishing_hands_over_the_next() -> None:
+    """One call finishes an item and claims the next.
+
+    Two calls cost a session two model turns for one step: measured over two
+    weeks, some 2,100 turns did nothing but queue bookkeeping (2026-12-25).
+    """
+    print("\nfinishing hands over the next")
+    session = "handover"
+    first = store.add(session, "one", "inline")
+    second = store.add(session, "two", "inline")
+    store.claim_next(session)
+    done, following = store.finish_and_claim(session, first["id"], "ok")
+    check("the finished item is done", done["status"] == "done" and done["result"] == "ok")
+    check("the next one is claimed in the same call",
+          following is not None and following["id"] == second["id"] and following["status"] == "in_progress")
+    check("and that is what the file says", store.current(session)["id"] == second["id"])
+    last, nothing = store.finish_and_claim(session, second["id"], "", failed=True)
+    check("a drained queue says so", nothing is None and last["status"] == "failed")
+    third = store.add(session, "three", "inline")
+    store.add(session, "four", "inline")
+    store.claim_next(session)
+    store.finish(session, third["id"])
+    check("a plain finish still claims nothing", store.current(session) is None)
+
+
+def many_old_queues_do_not_slow_the_board() -> None:
+    """The board used to read every session file ever written on every change."""
+    print("\nold queues are not read again")
+    for n in range(40):
+        store.add(f"old-{n}", "x", "inline")
+    store.sessions()
+    reads = []
+    real = store._read_text
+    store._read_text = lambda path: (reads.append(path), real(path))[1]
+    try:
+        store.sessions()
+        check("nothing changed, nothing is read", not reads, f"{len(reads)} read")
+        store.add("old-7", "y", "inline")
+        reads.clear()
+        listed = {s["session_id"]: s for s in store.sessions()}
+        check("one change, one file read", len(reads) == 1, f"{len(reads)} read")
+        check("and the change is seen", listed["old-7"]["pending"] == 2)
+    finally:
+        store._read_text = real
+
+
 def main() -> int:
     print(f"queue home: {HOME}")
     print(f"server:     {BASE}\n")
     server = start_server()
     try:
+        finishing_hands_over_the_next()
+        many_old_queues_do_not_slow_the_board()
         added_work_is_picked_up()
         the_mode_survives()
         nothing_is_lost_under_load()
